@@ -1169,19 +1169,23 @@ class KubernetesClient:
         configmap, result = self._get_json(f"get configmap {name} -n {namespace} -o json", timeout=30)
         return configmap or {}, result
 
-    def can_i(self, verb: str, resource: str, namespace: str | None = None, *, subresource: str | None = None) -> bool:
+    def can_i(
+        self, verb: str, resource: str, namespace: str | None = None, *, subresource: str | None = None
+    ) -> tuple[bool, CommandResult]:
         """
         Whether the kubeconfig's user may do verb on resource, per kubectl auth can-i.
 
         resource may name one object, e.g. "secret/auth". With no namespace the question
-        covers all namespaces.
+        covers all namespaces. When the answer is False, the result's stdout is "no" for a
+        denial; anything else means kubectl could not ask, e.g. the cluster is unreachable.
         """
         scope = f"-n {namespace}" if namespace else "--all-namespaces"
         args = f"auth can-i {verb} {resource} {scope}"
         if subresource:
             args += f" --subresource={subresource}"
+        result = self._run_kubectl(args, timeout=15)
         # can-i exits 1 for "no", so the answer is read from stdout, not the exit code.
-        return self._run_kubectl(args, timeout=15).stdout.strip() == "yes"
+        return result.stdout.strip() == "yes", result
 
     # -------------------------------------------------------------------------
     # Argo CD Operations

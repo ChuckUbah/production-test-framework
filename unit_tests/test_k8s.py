@@ -1989,8 +1989,9 @@ class TestArgoAndAccess:
         ],
     )
     def test_can_i_command(self, k8s_client, mock_ssh, args, kwargs, expected):
-        mock_ssh.run_kubectl.return_value = CommandResult(returncode=0, stdout="yes\n", stderr="")
-        assert k8s_client.can_i(*args, **kwargs) is True
+        answer = CommandResult(returncode=0, stdout="yes\n", stderr="")
+        mock_ssh.run_kubectl.return_value = answer
+        assert k8s_client.can_i(*args, **kwargs) == (True, answer)
         assert mock_ssh.run_kubectl.call_args[0][0] == expected
 
     @pytest.mark.parametrize(
@@ -2002,4 +2003,5 @@ class TestArgoAndAccess:
     )
     def test_can_i_false_unless_yes(self, k8s_client, mock_ssh, result):
         mock_ssh.run_kubectl.return_value = result
-        assert k8s_client.can_i("delete", "pods", "ns") is False
+        # The result tells a denial ("no") from a kubectl failure.
+        assert k8s_client.can_i("delete", "pods", "ns") == (False, result)

@@ -161,6 +161,15 @@ class ArgoApplication:
         return self.health_status == "Healthy"
 
 
+def _argo_source(source: dict) -> ArgoSource:
+    return ArgoSource(
+        repo_url=source.get("repoURL", ""),
+        target_revision=source.get("targetRevision", ""),
+        chart=source.get("chart"),
+        path=source.get("path"),
+    )
+
+
 def _argo_application(item: dict) -> ArgoApplication:
     """Parse an Application object; a single-source app has spec.source, a multi-source app spec.sources."""
     spec = item.get("spec") or {}
@@ -170,15 +179,7 @@ def _argo_application(item: dict) -> ArgoApplication:
         name=(item.get("metadata") or {}).get("name", ""),
         sync_status=(status.get("sync") or {}).get("status", "Unknown"),
         health_status=(status.get("health") or {}).get("status", "Unknown"),
-        sources=tuple(
-            ArgoSource(
-                repo_url=source.get("repoURL", ""),
-                target_revision=source.get("targetRevision", ""),
-                chart=source.get("chart"),
-                path=source.get("path"),
-            )
-            for source in raw_sources
-        ),
+        sources=tuple(_argo_source(source) for source in raw_sources),
     )
 
 
@@ -1161,13 +1162,31 @@ class KubernetesClient:
 
         The values under "data" are still base64-encoded, as the API returns them.
         """
-        secret, result = self._get_json(f"get secret {name} -n {namespace} -o json", timeout=30)
-        return secret or {}, result
+        return self._get_object("secret", name, namespace)
 
     def get_configmap(self, name: str, namespace: str) -> tuple[dict, CommandResult]:
         """Get a ConfigMap as its JSON object, empty when it cannot be read."""
-        configmap, result = self._get_json(f"get configmap {name} -n {namespace} -o json", timeout=30)
-        return configmap or {}, result
+        return self._get_object("configmap", name, namespace)
+
+    def _get_object(self, kind: str, name: str, namespace: str) -> tuple[dict, CommandResult]:
+        """Get one object as its JSON, empty when it cannot be read."""
+        obj, result = self._get_json(f"get {kind} {name} -n {namespace} -o json", timeout=30)
+        return obj or {}, result
+
+    # -------------------------------------------------------------------------
+    # Argo CD Operations
+    # -------------------------------------------------------------------------
+
+    def argocd_applications(self, namespace: str) -> tuple[list[ArgoApplication], CommandResult]:
+        """The Argo CD Applications in namespace, empty when they cannot be read."""
+        data, result = self._get_json(f"get applications.argoproj.io -n {namespace} -o json", timeout=30)
+        if data is None:
+            return [], result
+        return [_argo_application(item) for item in data.get("items") or []], result
+
+    # -------------------------------------------------------------------------
+    # Cluster Operations
+    # -------------------------------------------------------------------------
 
     def can_i(
         self, verb: str, resource: str, namespace: str | None = None, *, subresource: str | None = None
@@ -1186,21 +1205,6 @@ class KubernetesClient:
         result = self._run_kubectl(args, timeout=15)
         # can-i exits 1 for "no", so the answer is read from stdout, not the exit code.
         return result.stdout.strip() == "yes", result
-
-    # -------------------------------------------------------------------------
-    # Argo CD Operations
-    # -------------------------------------------------------------------------
-
-    def argocd_applications(self, namespace: str) -> tuple[list[ArgoApplication], CommandResult]:
-        """The Argo CD Applications in namespace, empty when they cannot be read."""
-        data, result = self._get_json(f"get applications.argoproj.io -n {namespace} -o json", timeout=30)
-        if data is None:
-            return [], result
-        return [_argo_application(item) for item in data.get("items") or []], result
-
-    # -------------------------------------------------------------------------
-    # Cluster Operations
-    # -------------------------------------------------------------------------
 
     def apply_manifest(self, manifest: str, namespace: str) -> CommandResult:
         """

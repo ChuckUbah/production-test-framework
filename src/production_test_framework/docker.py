@@ -15,6 +15,7 @@ from .host import Host
 __all__ = [
     "CONTAINER_LABEL",
     "docker_argv",
+    "docker_available",
     "force_remove_container",
     "label_args",
     "list_containers_by_label",
@@ -38,6 +39,19 @@ def docker_argv(*args: str, sudo: bool = False) -> list[str]:
     """
     prefix = ["sudo", "docker"] if sudo else ["docker"]
     return [*prefix, *args]
+
+
+def docker_available(*, sudo: bool = False, timeout: float = 15.0) -> bool:
+    """
+    True when the docker daemon answers ``docker info`` for this user.
+    """
+    try:
+        completed = subprocess.run(
+            docker_argv("info", sudo=sudo), capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except OSError, subprocess.SubprocessError:
+        return False
+    return completed.returncode == 0
 
 
 def unique_container_name(base: str) -> str:

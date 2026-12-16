@@ -293,9 +293,11 @@ class KubernetesClient:
     Otherwise executes kubectl on the remote host via SSH.
     """
 
-    def __init__(self, config: LGTMConfig, ssh: SSHExecutor | None = None):
+    def __init__(self, config: LGTMConfig, ssh: SSHExecutor | None = None, *, kubeconfig: str | Path | None = None):
+        """kubeconfig, when given, is the one local kubectl uses, e.g. a second identity's."""
         self.config = config
         self.ssh = ssh or SSHExecutor(config)
+        self.kubeconfig = kubeconfig
 
     @classmethod
     def environment_variables(cls) -> list[EnvironmentVariable]:
@@ -328,7 +330,8 @@ class KubernetesClient:
     def _run_kubectl(self, args: str, timeout: int = 60, stdin_data: str | None = None) -> CommandResult:
         """Execute kubectl on localhost or on the remote host via SSH."""
         if is_localhost(self.config.host):
-            return self._run_kubectl_local(args, timeout=timeout, stdin_data=stdin_data)
+            kubeconfig = str(self.kubeconfig) if self.kubeconfig else None
+            return self._run_kubectl_local(args, timeout=timeout, kubeconfig=kubeconfig, stdin_data=stdin_data)
         return self.ssh.run_kubectl(args, timeout=timeout, stdin_data=stdin_data)
 
     def _get_json(self, args: str, timeout: int = 60) -> tuple[dict | None, CommandResult]:
@@ -1173,9 +1176,39 @@ class KubernetesClient:
         obj, result = self._get_json(f"get {kind} {name} -n {namespace} -o json", timeout=30)
         return obj or {}, result
 
+    def patch(
+        self, kind: str, name: str, namespace: str, patch: dict | list, *, patch_type: str = "merge"
+    ) -> CommandResult:
+        """
+        Patch one object. patch_type is merge, json or strategic.
+
+        The patch goes to kubectl on stdin, so values such as secrets never appear in its arguments.
+        """
+        args = f"patch {kind} {name} -n {namespace} --type={patch_type} --patch-file=/dev/stdin"
+        return self._run_kubectl(args, timeout=30, stdin_data=json.dumps(patch))
+
     # -------------------------------------------------------------------------
     # Argo CD Operations
     # -------------------------------------------------------------------------
+
+    def argocd_sync(
+        self,
+        app: str,
+        namespace: str,
+        *,
+        revision: str | None = None,
+        sync_options: tuple[str, ...] = ("ServerSideApply=true",),
+    ) -> CommandResult:
+        """
+        Start a sync of an Argo CD Application, as `argocd app sync` does, by setting its operation.
+
+        Argo CD runs the operation and then clears it; the app's status shows the result.
+        """
+        sync: dict = {"syncOptions": list(sync_options)}
+        if revision:
+            sync["revision"] = revision
+        operation = {"initiatedBy": {"username": "production-test-framework"}, "sync": sync}
+        return self.patch("applications.argoproj.io", app, namespace, {"operation": operation})
 
     def argocd_applications(self, namespace: str) -> tuple[list[ArgoApplication], CommandResult]:
         """The Argo CD Applications in namespace, empty when they cannot be read."""

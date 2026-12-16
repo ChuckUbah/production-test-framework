@@ -2005,3 +2005,68 @@ class TestArgoAndAccess:
         mock_ssh.run_kubectl.return_value = result
         # The result tells a denial ("no") from a kubectl failure.
         assert k8s_client.can_i("delete", "pods", "ns") == (False, result)
+
+
+class TestPatchAndSync:
+    """Tests for patch, argocd_sync and a client's own kubeconfig."""
+
+    @pytest.fixture
+    def mock_ssh(self):
+        ssh = MagicMock()
+        ssh.run_kubectl = MagicMock(return_value=CommandResult(returncode=0, stdout="patched", stderr=""))
+        return ssh
+
+    @pytest.fixture
+    def k8s_client(self, lgtm_config, mock_ssh):
+        return KubernetesClient(lgtm_config, ssh=mock_ssh)
+
+    def test_patch_sends_the_patch_on_stdin(self, k8s_client, mock_ssh):
+        result = k8s_client.patch("secret", "auth", "mc", {"stringData": {"password": "s3cret"}})
+
+        assert result.success
+        args, kwargs = mock_ssh.run_kubectl.call_args
+        assert args[0] == "patch secret auth -n mc --type=merge --patch-file=/dev/stdin"
+        assert "s3cret" not in args[0]
+        assert json.loads(kwargs["stdin_data"]) == {"stringData": {"password": "s3cret"}}
+
+    def test_json_patch(self, k8s_client, mock_ssh):
+        ops = [{"op": "remove", "path": "/data/issuer-url"}]
+        k8s_client.patch("secret", "auth", "mc", ops, patch_type="json")
+        args, kwargs = mock_ssh.run_kubectl.call_args
+        assert "--type=json" in args[0]
+        assert json.loads(kwargs["stdin_data"]) == ops
+
+    def test_argocd_sync_sets_the_operation(self, k8s_client, mock_ssh):
+        k8s_client.argocd_sync("root", "argocd", revision="release/1.0")
+
+        args, kwargs = mock_ssh.run_kubectl.call_args
+        assert args[0] == "patch applications.argoproj.io root -n argocd --type=merge --patch-file=/dev/stdin"
+        assert json.loads(kwargs["stdin_data"]) == {
+            "operation": {
+                "initiatedBy": {"username": "production-test-framework"},
+                "sync": {"syncOptions": ["ServerSideApply=true"], "revision": "release/1.0"},
+            }
+        }
+
+    def test_argocd_sync_without_revision(self, k8s_client, mock_ssh):
+        k8s_client.argocd_sync("root", "argocd", sync_options=())
+        sync = json.loads(mock_ssh.run_kubectl.call_args.kwargs["stdin_data"])["operation"]["sync"]
+        assert sync == {"syncOptions": []}
+
+    def test_local_client_uses_its_kubeconfig(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("KUBECONFIG", "/other/config")
+        client = KubernetesClient(LGTMConfig(host="localhost"), ssh=MagicMock(), kubeconfig=tmp_path / "deployer")
+        with patch("production_test_framework.k8s.run_command") as run:
+            run.return_value = CommandResult(returncode=0, stdout="", stderr="")
+            client.patch("secret", "auth", "mc", {})
+        cmd = run.call_args[0][0]
+        assert cmd[:3] == ["kubectl", "--kubeconfig", str(tmp_path / "deployer")]
+        assert run.call_args.kwargs["stdin_data"] == "{}"
+
+    def test_local_client_without_kubeconfig_is_unchanged(self, monkeypatch):
+        monkeypatch.setenv("KUBECONFIG", "/other/config")
+        client = KubernetesClient(LGTMConfig(host="localhost"), ssh=MagicMock())
+        with patch("production_test_framework.k8s.run_command") as run:
+            run.return_value = CommandResult(returncode=0, stdout="", stderr="")
+            client.can_i("get", "pods", "ns")
+        assert run.call_args[0][0][:2] == ["kubectl", "auth"]

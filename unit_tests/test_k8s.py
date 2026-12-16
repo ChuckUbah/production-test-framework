@@ -2036,22 +2036,67 @@ class TestPatchAndSync:
         assert "--type=json" in args[0]
         assert json.loads(kwargs["stdin_data"]) == ops
 
-    def test_argocd_sync_sets_the_operation(self, k8s_client, mock_ssh):
-        k8s_client.argocd_sync("root", "argocd", revision="release/1.0")
+    def _app(self, mock_ssh, application, patched="patched"):
+        mock_ssh.run_kubectl.side_effect = [
+            CommandResult(returncode=0, stdout=json.dumps(application), stderr=""),
+            CommandResult(returncode=0, stdout=patched, stderr=""),
+        ]
 
-        args, kwargs = mock_ssh.run_kubectl.call_args
-        assert args[0] == "patch applications.argoproj.io root -n argocd --type=merge --patch-file=/dev/stdin"
-        assert json.loads(kwargs["stdin_data"]) == {
+    def test_argocd_sync_sets_the_operation(self, k8s_client, mock_ssh):
+        self._app(mock_ssh, {"spec": {"syncPolicy": {"syncOptions": ["CreateNamespace=true"]}}})
+        assert k8s_client.argocd_sync("root", "argocd", revision="release/1.0").success
+
+        get, patch_call = mock_ssh.run_kubectl.call_args_list
+        assert get.args[0] == "get applications.argoproj.io root -n argocd -o json"
+        assert (
+            patch_call.args[0] == "patch applications.argoproj.io root -n argocd --type=merge --patch-file=/dev/stdin"
+        )
+        assert json.loads(patch_call.kwargs["stdin_data"]) == {
             "operation": {
                 "initiatedBy": {"username": "production-test-framework"},
-                "sync": {"syncOptions": ["ServerSideApply=true"], "revision": "release/1.0"},
+                "sync": {"syncOptions": ["CreateNamespace=true"], "revision": "release/1.0"},
             }
         }
 
-    def test_argocd_sync_without_revision(self, k8s_client, mock_ssh):
-        k8s_client.argocd_sync("root", "argocd", sync_options=())
+    def test_argocd_sync_options_replace_the_apps(self, k8s_client, mock_ssh):
+        self._app(mock_ssh, {"spec": {"syncPolicy": {"syncOptions": ["CreateNamespace=true"]}}})
+        k8s_client.argocd_sync("root", "argocd", sync_options=("ServerSideApply=true",))
         sync = json.loads(mock_ssh.run_kubectl.call_args.kwargs["stdin_data"])["operation"]["sync"]
-        assert sync == {"syncOptions": []}
+        assert sync == {"syncOptions": ["ServerSideApply=true"]}
+
+    def test_argocd_sync_without_options_or_revision(self, k8s_client, mock_ssh):
+        self._app(mock_ssh, {"spec": {}})
+        k8s_client.argocd_sync("root", "argocd")
+        assert json.loads(mock_ssh.run_kubectl.call_args.kwargs["stdin_data"])["operation"]["sync"] == {}
+
+    @pytest.mark.parametrize(
+        "application",
+        [
+            {"operation": {"sync": {}}},
+            {"status": {"operationState": {"phase": "Running"}}},
+            {"status": {"operationState": {"phase": "Terminating"}}},
+        ],
+    )
+    def test_argocd_sync_refuses_an_operation_in_progress(self, k8s_client, mock_ssh, application):
+        self._app(mock_ssh, application)
+        result = k8s_client.argocd_sync("root", "argocd")
+        assert (result.success, result.stderr) == (False, "another operation is in progress on root")
+        assert mock_ssh.run_kubectl.call_count == 1
+
+    def test_argocd_sync_when_the_app_cannot_be_read(self, k8s_client, mock_ssh):
+        denied = CommandResult(returncode=1, stdout="", stderr="Error from server (Forbidden)")
+        mock_ssh.run_kubectl.return_value = denied
+        assert k8s_client.argocd_sync("root", "argocd") == denied
+        assert mock_ssh.run_kubectl.call_count == 1
+
+    def test_patch_rejects_an_unknown_type(self, k8s_client, mock_ssh):
+        with pytest.raises(ValueError, match="patch_type must be one of merge, json, strategic"):
+            k8s_client.patch("secret", "auth", "mc", {}, patch_type="merge --dry-run=server")
+        mock_ssh.run_kubectl.assert_not_called()
+
+    def test_patch_quotes_the_target(self, k8s_client, mock_ssh):
+        k8s_client.patch("secret", "auth; rm -rf /", "mc", {})
+        assert mock_ssh.run_kubectl.call_args.args[0].startswith("patch secret 'auth; rm -rf /' -n mc ")
 
     def test_local_client_uses_its_kubeconfig(self, monkeypatch, tmp_path):
         monkeypatch.setenv("KUBECONFIG", "/other/config")
@@ -2062,6 +2107,10 @@ class TestPatchAndSync:
         cmd = run.call_args[0][0]
         assert cmd[:3] == ["kubectl", "--kubeconfig", str(tmp_path / "deployer")]
         assert run.call_args.kwargs["stdin_data"] == "{}"
+
+    def test_kubeconfig_rejected_for_a_remote_host(self, lgtm_config):
+        with pytest.raises(ValueError, match="kubeconfig is only supported for localhost"):
+            KubernetesClient(lgtm_config, ssh=MagicMock(), kubeconfig="/path/deployer")
 
     def test_local_client_without_kubeconfig_is_unchanged(self, monkeypatch):
         monkeypatch.setenv("KUBECONFIG", "/other/config")

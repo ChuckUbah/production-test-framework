@@ -48,6 +48,7 @@ ENDPOINTS_INTERVAL_S = 2.0
 
 STARTUP_RESTART_GRACE_S = 5 * 60
 MAX_POD_RESTARTS = 10
+PATCH_TYPES = ("merge", "json", "strategic")
 # How recently a restart must have happened to mean anything is wrong *now*. Without this a
 # single node reboot restarts every pod in a namespace at once and fails the restart checks
 # for as long as those pods live, which on a long-lived cluster is indefinitely.
@@ -294,7 +295,9 @@ class KubernetesClient:
     """
 
     def __init__(self, config: LGTMConfig, ssh: SSHExecutor | None = None, *, kubeconfig: str | Path | None = None):
-        """kubeconfig, when given, is the one local kubectl uses, e.g. a second identity's."""
+        """kubeconfig, when given, is the one local kubectl uses, e.g. a second identity's; localhost only."""
+        if kubeconfig and not is_localhost(config.host):
+            raise ValueError(f"kubeconfig is only supported for localhost, not {config.host}")
         self.config = config
         self.ssh = ssh or SSHExecutor(config)
         self.kubeconfig = kubeconfig
@@ -1184,7 +1187,10 @@ class KubernetesClient:
 
         The patch goes to kubectl on stdin, so values such as secrets never appear in its arguments.
         """
-        args = f"patch {kind} {name} -n {namespace} --type={patch_type} --patch-file=/dev/stdin"
+        if patch_type not in PATCH_TYPES:
+            raise ValueError(f"patch_type must be one of {', '.join(PATCH_TYPES)}, not {patch_type!r}")
+        target = " ".join(shlex.quote(part) for part in (kind, name, "-n", namespace))
+        args = f"patch {target} --type={patch_type} --patch-file=/dev/stdin"
         return self._run_kubectl(args, timeout=30, stdin_data=json.dumps(patch))
 
     # -------------------------------------------------------------------------
@@ -1197,14 +1203,25 @@ class KubernetesClient:
         namespace: str,
         *,
         revision: str | None = None,
-        sync_options: tuple[str, ...] = ("ServerSideApply=true",),
+        sync_options: tuple[str, ...] | None = None,
     ) -> CommandResult:
         """
-        Start a sync of an Argo CD Application, as `argocd app sync` does, by setting its operation.
+        Start a sync of an Argo CD Application by setting its operation for the controller to run.
 
-        Argo CD runs the operation and then clears it; the app's status shows the result.
+        This writes the Application directly, so the Argo CD API server's RBAC and sync windows do
+        not apply. With no sync_options, the sync uses the app's syncPolicy.syncOptions. The sync
+        fails without a change when another operation is in progress. The controller clears the
+        operation when it ends; the app's status shows the result.
         """
-        sync: dict = {"syncOptions": list(sync_options)}
+        application, result = self._get_object("applications.argoproj.io", app, namespace)
+        if not application:
+            return result
+        phase = ((application.get("status") or {}).get("operationState") or {}).get("phase")
+        if application.get("operation") or phase in ("Running", "Terminating"):
+            return CommandResult(returncode=1, stdout="", stderr=f"another operation is in progress on {app}")
+        if sync_options is None:
+            sync_options = ((application.get("spec") or {}).get("syncPolicy") or {}).get("syncOptions") or ()
+        sync: dict = {"syncOptions": list(sync_options)} if sync_options else {}
         if revision:
             sync["revision"] = revision
         operation = {"initiatedBy": {"username": "production-test-framework"}, "sync": sync}

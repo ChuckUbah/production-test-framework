@@ -49,6 +49,7 @@ ENDPOINTS_INTERVAL_S = 2.0
 STARTUP_RESTART_GRACE_S = 5 * 60
 MAX_POD_RESTARTS = 10
 PATCH_TYPES = ("merge", "json", "strategic")
+ARGO_APPLICATIONS = "applications.argoproj.io"
 # How recently a restart must have happened to mean anything is wrong *now*. Without this a
 # single node reboot restarts every pod in a namespace at once and fails the restart checks
 # for as long as those pods live, which on a long-lived cluster is indefinitely.
@@ -182,6 +183,12 @@ def _argo_application(item: dict) -> ArgoApplication:
         health_status=(status.get("health") or {}).get("status", "Unknown"),
         sources=tuple(_argo_source(source) for source in raw_sources),
     )
+
+
+def _argo_operation_in_progress(item: dict) -> bool:
+    """Whether an Application has an operation set, or its last operation has not ended."""
+    phase = ((item.get("status") or {}).get("operationState") or {}).get("phase")
+    return bool(item.get("operation")) or phase in ("Running", "Terminating")
 
 
 @dataclass(frozen=True)
@@ -1044,9 +1051,7 @@ class KubernetesClient:
             {"op": "test", "path": f"{path}/name", "value": name},
             {"op": "replace", "path": path, "value": spec},
         ]
-        result = self._run_kubectl(
-            f"patch deployment {deployment} -n {namespace} --type=json -p {shlex.quote(json.dumps(patch))}"
-        )
+        result = self.patch("deployment", deployment, namespace, patch, patch_type="json", timeout=60)
         if not result.success:
             return result
         return self.wait_for_rollout(namespace, "deployment", deployment, timeout=timeout)
@@ -1180,7 +1185,7 @@ class KubernetesClient:
         return obj or {}, result
 
     def patch(
-        self, kind: str, name: str, namespace: str, patch: dict | list, *, patch_type: str = "merge"
+        self, kind: str, name: str, namespace: str, patch: dict | list, *, patch_type: str = "merge", timeout: int = 30
     ) -> CommandResult:
         """
         Patch one object. patch_type is merge, json or strategic.
@@ -1191,7 +1196,7 @@ class KubernetesClient:
             raise ValueError(f"patch_type must be one of {', '.join(PATCH_TYPES)}, not {patch_type!r}")
         target = " ".join(shlex.quote(part) for part in (kind, name, "-n", namespace))
         args = f"patch {target} --type={patch_type} --patch-file=/dev/stdin"
-        return self._run_kubectl(args, timeout=30, stdin_data=json.dumps(patch))
+        return self._run_kubectl(args, timeout=timeout, stdin_data=json.dumps(patch))
 
     # -------------------------------------------------------------------------
     # Argo CD Operations
@@ -1213,11 +1218,10 @@ class KubernetesClient:
         fails without a change when another operation is in progress. The controller clears the
         operation when it ends; the app's status shows the result.
         """
-        application, result = self._get_object("applications.argoproj.io", app, namespace)
+        application, result = self._get_object(ARGO_APPLICATIONS, app, namespace)
         if not application:
             return result
-        phase = ((application.get("status") or {}).get("operationState") or {}).get("phase")
-        if application.get("operation") or phase in ("Running", "Terminating"):
+        if _argo_operation_in_progress(application):
             return CommandResult(returncode=1, stdout="", stderr=f"another operation is in progress on {app}")
         if sync_options is None:
             sync_options = ((application.get("spec") or {}).get("syncPolicy") or {}).get("syncOptions") or ()
@@ -1225,11 +1229,11 @@ class KubernetesClient:
         if revision:
             sync["revision"] = revision
         operation = {"initiatedBy": {"username": "production-test-framework"}, "sync": sync}
-        return self.patch("applications.argoproj.io", app, namespace, {"operation": operation})
+        return self.patch(ARGO_APPLICATIONS, app, namespace, {"operation": operation})
 
     def argocd_applications(self, namespace: str) -> tuple[list[ArgoApplication], CommandResult]:
         """The Argo CD Applications in namespace, empty when they cannot be read."""
-        data, result = self._get_json(f"get applications.argoproj.io -n {namespace} -o json", timeout=30)
+        data, result = self._get_json(f"get {ARGO_APPLICATIONS} -n {namespace} -o json", timeout=30)
         if data is None:
             return [], result
         return [_argo_application(item) for item in data.get("items") or []], result

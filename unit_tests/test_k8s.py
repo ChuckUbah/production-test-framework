@@ -687,9 +687,10 @@ class TestKubernetesClientWorkloadState:
         result = k8s_client.replace_deployment_volume("ns", "app", spec, timeout=90)
 
         assert result.success is True
-        patch_args = mock_ssh.run_kubectl.call_args_list[1].args[0]
-        assert patch_args.startswith("patch deployment app -n ns --type=json -p ")
-        patch = json.loads(shlex.split(patch_args)[-1])
+        patch_call = mock_ssh.run_kubectl.call_args_list[1]
+        assert patch_call.args[0] == "patch deployment app -n ns --type=json --patch-file=/dev/stdin"
+        assert patch_call.kwargs["timeout"] == 60
+        patch = json.loads(patch_call.kwargs["stdin_data"])
         assert patch == [
             {"op": "test", "path": "/spec/template/spec/volumes/1/name", "value": "data"},
             {"op": "replace", "path": "/spec/template/spec/volumes/1", "value": spec},

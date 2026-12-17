@@ -1218,14 +1218,16 @@ class KubernetesClient:
         *,
         revision: str | None = None,
         sync_options: tuple[str, ...] | None = None,
+        prune: bool = False,
     ) -> CommandResult:
         """
         Start a sync of an Argo CD Application by setting its operation for the controller to run.
 
         This writes the Application directly, so the Argo CD API server's RBAC and sync windows do
         not apply. With no sync_options, the sync uses the app's syncPolicy.syncOptions. The sync
-        fails without a change when another operation is in progress. The controller clears the
-        operation when it ends; the app's status shows the result.
+        fails without a change when another operation is in progress. With prune, the sync deletes
+        the resources the source no longer has; like `argocd app sync`, it does not prune by default.
+        The controller clears the operation when it ends; the app's status shows the result.
         """
         application, result = self._get_object(ARGO_APPLICATIONS, app, namespace)
         if not application:
@@ -1237,6 +1239,8 @@ class KubernetesClient:
         sync: dict = {"syncOptions": list(sync_options)} if sync_options else {}
         if revision:
             sync["revision"] = revision
+        if prune:
+            sync["prune"] = True
         operation = {"initiatedBy": {"username": "production-test-framework"}, "sync": sync}
         return self.patch(ARGO_APPLICATIONS, app, namespace, {"operation": operation})
 

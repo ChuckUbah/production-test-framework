@@ -147,12 +147,17 @@ class ArgoSource:
 
 @dataclass(frozen=True)
 class ArgoApplication:
-    """An Argo CD Application: its sources and its sync and health status."""
+    """An Argo CD Application: its sources, its sync and health status, and its last operation."""
 
     name: str
     sync_status: str
     health_status: str
     sources: tuple[ArgoSource, ...]
+    operation_in_progress: bool = False
+    # Phase of the last operation (Running, Succeeded, Failed, Error, Terminating); None before the first.
+    operation_phase: str | None = None
+    # The revision the last sync asked for.
+    operation_revision: str | None = None
 
     @property
     def is_synced(self) -> bool:
@@ -177,11 +182,15 @@ def _argo_application(item: dict) -> ArgoApplication:
     spec = item.get("spec") or {}
     raw_sources = spec.get("sources") or ([spec["source"]] if spec.get("source") else [])
     status = item.get("status") or {}
+    operation_state = status.get("operationState") or {}
     return ArgoApplication(
         name=(item.get("metadata") or {}).get("name", ""),
         sync_status=(status.get("sync") or {}).get("status", "Unknown"),
         health_status=(status.get("health") or {}).get("status", "Unknown"),
         sources=tuple(_argo_source(source) for source in raw_sources),
+        operation_in_progress=_argo_operation_in_progress(item),
+        operation_phase=operation_state.get("phase"),
+        operation_revision=((operation_state.get("operation") or {}).get("sync") or {}).get("revision"),
     )
 
 

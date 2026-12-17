@@ -1953,6 +1953,26 @@ class TestArgoAndAccess:
         assert apps[0].is_synced and apps[0].is_healthy
         assert not apps[1].is_synced and not apps[1].is_healthy
 
+    @pytest.mark.parametrize(
+        "item, expected",
+        [
+            ({}, (False, None, None)),
+            ({"operation": {"sync": {"revision": "v2"}}}, (True, None, None)),
+            (
+                {"status": {"operationState": {"phase": "Running", "operation": {"sync": {"revision": "v2"}}}}},
+                (True, "Running", "v2"),
+            ),
+            (
+                {"status": {"operationState": {"phase": "Succeeded", "operation": {"sync": {"revision": "v2"}}}}},
+                (False, "Succeeded", "v2"),
+            ),
+        ],
+    )
+    def test_application_operation(self, k8s_client, mock_ssh, item, expected):
+        mock_ssh.run_kubectl.return_value = self._ok({"items": [{"metadata": {"name": "root"}, **item}]})
+        (app,), _ = k8s_client.argocd_applications("argocd")
+        assert (app.operation_in_progress, app.operation_phase, app.operation_revision) == expected
+
     def test_application_without_status_is_unknown(self, k8s_client, mock_ssh):
         mock_ssh.run_kubectl.return_value = self._ok({"items": [{"metadata": {"name": "new"}, "spec": {}}]})
         (app,), _ = k8s_client.argocd_applications("argocd")

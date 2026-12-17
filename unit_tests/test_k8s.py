@@ -2090,6 +2090,12 @@ class TestPatchAndSync:
         k8s_client.argocd_sync("root", "argocd")
         assert json.loads(mock_ssh.run_kubectl.call_args.kwargs["stdin_data"])["operation"]["sync"] == {}
 
+    def test_argocd_sync_with_prune(self, k8s_client, mock_ssh):
+        self._app(mock_ssh, {"spec": {}})
+        k8s_client.argocd_sync("root", "argocd", revision="v2", prune=True)
+        sync = json.loads(mock_ssh.run_kubectl.call_args.kwargs["stdin_data"])["operation"]["sync"]
+        assert sync == {"revision": "v2", "prune": True}
+
     @pytest.mark.parametrize(
         "application",
         [
